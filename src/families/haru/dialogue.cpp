@@ -16,6 +16,16 @@ using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
 /**
+ * How the codec runs beside the host's work on a frame. A WebAssembly module built without threads cannot start one, so
+ * there the codec runs when its result is taken, in the same order of the device's work and of the random draws.
+ */
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+constexpr std::launch beside = std::launch::deferred;
+#else
+constexpr std::launch beside = std::launch::async;
+#endif
+
+/**
  * What the graphs and the backend allocate while a conversation computes, beyond the weights, the cache and the states:
  * the buffers of the prompt's blocks of rows, of a frame's layers, logits and head, and of the codec, and the backend's
  * own. With 24 GiB of an RTX PRO 6000 free and Vulkan, a conversation of 60 minutes took 22.0 GiB of it at its peak
@@ -195,7 +205,7 @@ DialogueFrame Dialogue::step(const std::vector<float> & user, Randomness & r, Di
     // The codec encodes the user's frame on a thread of its own while the host builds the frame's graph, whose input of
     // the user's latent is set once the latent is drawn. Only the codec's thread uses the device until it ends.
     const Clock::time_point encoding = Clock::now();
-    std::future<std::vector<float>> encoded = std::async(std::launch::async, [&] { return codec_.encode(user); });
+    std::future<std::vector<float>> encoded = std::async(beside, [&] { return codec_.encode(user); });
     Graph g;
     ggml_tensor * user_input = nullptr;
     ggml_tensor * x = build_embed(g, {token_}, latent_last_, std::vector<float>((size_t) latent_, 0.0f), nullptr, nullptr, &user_input);
@@ -249,7 +259,7 @@ DialogueFrame Dialogue::finish(Graph & g, const Outputs & o, Randomness & r, Dia
     for (size_t i = 0; i < z.size(); i++) latent_last_[i] = head_.unscale(z[i]);
     // The codec decodes the frame's audio, which its token does not change, on a thread of its own while the host
     // draws the token. Only the codec's thread uses the device until it ends.
-    std::future<std::vector<float>> decoded = std::async(std::launch::async, [&] { return codec_.decode(latent_last_, 1); });
+    std::future<std::vector<float>> decoded = std::async(beside, [&] { return codec_.decode(latent_last_, 1); });
     const Clock::time_point sampling = Clock::now();
     shape_logits(l, *dry_, two.data(), ids_, settings_.eop_bias, must_speak_);
     must_speak_ = false;
