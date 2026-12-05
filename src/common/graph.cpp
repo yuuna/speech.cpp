@@ -131,7 +131,13 @@ void Graph::set(ggml_tensor * input, const std::vector<int32_t> & data) {
 }
 
 void Graph::compute_again(ggml_backend_t backend) {
-    for (const Upload & u : uploads_) ggml_backend_tensor_set(u.tensor, u.bytes.data(), 0, u.bytes.size());
+    // An input the host cannot write goes in the backend's stream ahead of the graph. Vulkan copies each synchronous
+    // write through a staging buffer and waits for it: the inputs of a frame of Haru-122B-A10B-Preview took 1.2 ms of its
+    // 80 ms that way on an RTX Spark (2026-12-05). Memory the host writes is written at once, as Metal's shared buffers are.
+    for (const Upload & u : uploads_) {
+        if (ggml_backend_buffer_is_host(u.tensor->buffer)) ggml_backend_tensor_set(u.tensor, u.bytes.data(), 0, u.bytes.size());
+        else ggml_backend_tensor_set_async(backend, u.tensor, u.bytes.data(), 0, u.bytes.size());
+    }
     compute_graph(backend, gf_);
 }
 

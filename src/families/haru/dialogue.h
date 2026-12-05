@@ -83,13 +83,13 @@ struct DialogueStages {
 
 /** The seconds a conversation's frames have spent in each part, summed from its start. */
 struct DialogueTimes {
-    /** The codec's encoding of the user's frames. */
+    /** The codec's encoding of the user's frames, during which the host builds each frame's graph. */
     double encode = 0;
-    /** The graphs of the language model's rows, the logits and the head. */
+    /** The graphs of the language model's rows, the logits and the head, computed. */
     double model = 0;
     /** The shaping of the logits and the draw of the tokens, on the host. */
     double sampling = 0;
-    /** The codec's decoding of the model's frames. */
+    /** The codec's decoding of the model's frames, beyond the draw of their tokens, which it runs beside. */
     double decode = 0;
 };
 
@@ -145,12 +145,25 @@ private:
     std::vector<float> sample(const std::vector<float> & mean, Randomness & r);
     /** The codec's latents normalized for the projections, as scale_latents() gives them. */
     std::vector<float> scaled(const std::vector<float> & latents) const;
-    /** Builds the input rows of `tokens` with the model's and the user's latents, scaled, each masked where a mask is given. */
+    /**
+     * Builds the input rows of `tokens` with the model's and the user's latents, scaled, each masked where a mask is
+     * given; `user_input`, when given, receives the input of the user's latents, for data set after the build.
+     */
     ggml_tensor * build_embed(Graph & g, const std::vector<int32_t> & tokens, const std::vector<float> & model, const std::vector<float> & user,
-                              const std::vector<float> * model_mask, const std::vector<float> * user_mask);
+                              const std::vector<float> * model_mask, const std::vector<float> * user_mask, ggml_tensor ** user_input = nullptr);
     ggml_tensor * project(Graph & g, const std::string & side, ggml_tensor * latents);
-    /** Gives the frame of the hidden state `hidden`, [hidden, 1], computing the outputs of `g` with it. */
-    DialogueFrame emit(Graph & g, ggml_tensor * hidden, Randomness & r, DialogueStages * stages);
+    /** The outputs a frame takes from its hidden state, and the input of the head's noise, which finish() draws. */
+    struct Outputs {
+        ggml_tensor * hidden = nullptr;
+        ggml_tensor * logits = nullptr;
+        ggml_tensor * silent = nullptr;
+        ggml_tensor * latent = nullptr;
+        ggml_tensor * noise = nullptr;
+    };
+    /** Builds in `g` the outputs of the hidden state `hidden`, [hidden, 1]. */
+    Outputs build_outputs(Graph & g, ggml_tensor * hidden);
+    /** Gives the frame of the outputs `o`, drawing the head's noise and computing `g`. */
+    DialogueFrame finish(Graph & g, const Outputs & o, Randomness & r, DialogueStages * stages);
 
     const ModelFile & m_;
     ggml_backend_t backend_;

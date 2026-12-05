@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <future>
 
 #include "error.h"
 
@@ -127,14 +128,16 @@ ggml_tensor * Dialogue::project(Graph & g, const std::string & side, ggml_tensor
 }
 
 ggml_tensor * Dialogue::build_embed(Graph & g, const std::vector<int32_t> & tokens, const std::vector<float> & model, const std::vector<float> & user,
-                                    const std::vector<float> * model_mask, const std::vector<float> * user_mask) {
+                                    const std::vector<float> * model_mask, const std::vector<float> * user_mask, ggml_tensor ** user_input) {
     ggml_context * c = g.ctx();
     const int64_t n = (int64_t) tokens.size();
     ggml_tensor * x = ggml_get_rows(c, m_.tensor("token_embd"), g.input(tokens, n));
     const std::pair<const char *, std::pair<const std::vector<float> *, const std::vector<float> *>> sides[] = {
         {"model", {&model, model_mask}}, {"user", {&user, user_mask}}};
     for (const auto & [side, data] : sides) {
-        ggml_tensor * y = project(g, side, g.input(scaled(*data.first), latent_, n));
+        ggml_tensor * in = g.input(scaled(*data.first), latent_, n);
+        if (user_input && data.first == &user) *user_input = in;
+        ggml_tensor * y = project(g, side, in);
         if (data.second) y = ggml_mul(c, y, g.input(*data.second, 1, n));
         x = ggml_add(c, x, y);
     }
@@ -180,7 +183,8 @@ DialogueFrame Dialogue::start(const std::vector<int32_t> & card, const std::vect
         stages->embeddings.insert(stages->embeddings.end(), embeddings.begin(), embeddings.end());
     }
     Graph frame;
-    return emit(frame, frame.input(std::vector<float>(rows.end() - hidden_, rows.end()), hidden_, 1), r, stages);
+    const Outputs o = build_outputs(frame, frame.input(std::vector<float>(rows.end() - hidden_, rows.end()), hidden_, 1));
+    return finish(frame, o, r, stages);
 }
 
 DialogueFrame Dialogue::step(const std::vector<float> & user, Randomness & r, DialogueStages * stages) {
@@ -188,21 +192,24 @@ DialogueFrame Dialogue::step(const std::vector<float> & user, Randomness & r, Di
         throw Error(Fault::InvalidArgument, "a frame of the user's audio is " + std::to_string(codec_.frame_samples()) + " samples", "audio");
     }
     if (done()) throw Error(Fault::OutOfRange, "the conversation has given its " + std::to_string(settings_.max_frames) + " frames", "max_frames");
+    // The codec encodes the user's frame on a thread of its own while the host builds the frame's graph, whose input of
+    // the user's latent is set once the latent is drawn. Only the codec's thread uses the device until it ends.
     const Clock::time_point encoding = Clock::now();
-    const std::vector<float> mean = codec_.encode(user);
+    std::future<std::vector<float>> encoded = std::async(std::launch::async, [&] { return codec_.encode(user); });
+    Graph g;
+    ggml_tensor * user_input = nullptr;
+    ggml_tensor * x = build_embed(g, {token_}, latent_last_, std::vector<float>((size_t) latent_, 0.0f), nullptr, nullptr, &user_input);
+    if (stages) g.output(x);
+    const Outputs o = build_outputs(g, decoder_.build_rows(g, x));
+    const std::vector<float> mean = encoded.get();
     times_.encode += seconds_since(encoding);
     const std::vector<float> latent = sample(mean, r);
+    g.set(user_input, scaled(latent));
     if (stages) {
         stages->user_means.insert(stages->user_means.end(), mean.begin(), mean.end());
         stages->user_latents.insert(stages->user_latents.end(), latent.begin(), latent.end());
     }
-    const Clock::time_point building = Clock::now();
-    Graph g;
-    ggml_tensor * x = build_embed(g, {token_}, latent_last_, latent, nullptr, nullptr);
-    if (stages) g.output(x);
-    ggml_tensor * hidden = decoder_.build_rows(g, x);
-    times_.model += seconds_since(building);
-    DialogueFrame f = emit(g, hidden, r, stages);
+    DialogueFrame f = finish(g, o, r, stages);
     decoder_.advance(1);
     if (stages) {
         const std::vector<float> e = Graph::read(x);
@@ -211,35 +218,46 @@ DialogueFrame Dialogue::step(const std::vector<float> & user, Randomness & r, Di
     return f;
 }
 
-DialogueFrame Dialogue::emit(Graph & g, ggml_tensor * hidden, Randomness & r, DialogueStages * stages) {
+Dialogue::Outputs Dialogue::build_outputs(Graph & g, ggml_tensor * hidden) {
+    Outputs o;
+    o.hidden = hidden;
+    o.noise = g.input(std::vector<float>((size_t) latent_, 0.0f), latent_, 1);
+    o.logits = build_logits(g, m_, hidden);
+    o.silent = build_silent_logits(g, m_, hidden);
+    o.latent = head_.build(g, hidden, o.noise);
+    for (ggml_tensor * t : {o.hidden, o.logits, o.silent, o.latent}) g.output(t);
+    return o;
+}
+
+DialogueFrame Dialogue::finish(Graph & g, const Outputs & o, Randomness & r, DialogueStages * stages) {
     const Clock::time_point computing = Clock::now();
     std::vector<float> noise((size_t) latent_);
     r.normal(noise.data(), noise.size());
-    ggml_tensor * logits = build_logits(g, m_, hidden);
-    ggml_tensor * silent = build_silent_logits(g, m_, hidden);
-    ggml_tensor * latent = head_.build(g, hidden, g.input(noise, latent_, 1));
-    for (ggml_tensor * t : {hidden, logits, silent, latent}) g.output(t);
+    g.set(o.noise, noise);
     decoder_.compute(g);
-    std::vector<float> l = Graph::read(logits);
-    const std::vector<float> two = Graph::read(silent), z = Graph::read(latent);
+    std::vector<float> l = Graph::read(o.logits);
+    const std::vector<float> two = Graph::read(o.silent), z = Graph::read(o.latent);
     times_.model += seconds_since(computing);
     if (stages) {
-        const std::vector<float> h = Graph::read(hidden);
+        const std::vector<float> h = Graph::read(o.hidden);
         stages->hidden.insert(stages->hidden.end(), h.begin(), h.end());
         stages->logits.insert(stages->logits.end(), l.begin(), l.end());
         stages->silent_logits.insert(stages->silent_logits.end(), two.begin(), two.end());
         stages->head_latents.insert(stages->head_latents.end(), z.begin(), z.end());
     }
+    latent_last_.resize(z.size());
+    for (size_t i = 0; i < z.size(); i++) latent_last_[i] = head_.unscale(z[i]);
+    // The codec decodes the frame's audio, which its token does not change, on a thread of its own while the host
+    // draws the token. Only the codec's thread uses the device until it ends.
+    std::future<std::vector<float>> decoded = std::async(std::launch::async, [&] { return codec_.decode(latent_last_, 1); });
     const Clock::time_point sampling = Clock::now();
     shape_logits(l, *dry_, two.data(), ids_, settings_.eop_bias, must_speak_);
     must_speak_ = false;
     DialogueFrame f;
     f.token = r.token(candidates(l, settings_.sampling));
     times_.sampling += seconds_since(sampling);
-    latent_last_.resize(z.size());
-    for (size_t i = 0; i < z.size(); i++) latent_last_[i] = head_.unscale(z[i]);
     const Clock::time_point decoding = Clock::now();
-    f.audio = codec_.decode(latent_last_, 1);
+    f.audio = decoded.get();
     times_.decode += seconds_since(decoding);
     if (stages) {
         stages->latents.insert(stages->latents.end(), latent_last_.begin(), latent_last_.end());
