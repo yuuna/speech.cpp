@@ -229,25 +229,39 @@ ggml_tensor * Qwen35Decoder::experts(Graph & g, int l, ggml_tensor * x, ggml_ten
     ggml_tensor * weights = ggml_get_rows(c, ggml_reshape_3d(c, probabilities, 1, experts_, n), chosen);
     if (norm_topk_) weights = ggml_div(c, weights, ggml_reshape_3d(c, ggml_sum_rows(c, ggml_reshape_2d(c, weights, used_, n)), 1, 1, n));
     ggml_tensor * rows = ggml_reshape_3d(c, x, h_, 1, n);
+    // A backend fuses an operation with the one it follows only where the graph holds them next to each other, so the
+    // operands each takes from elsewhere join the graph first: Vulkan then multiplies a product of the experts by its
+    // scale, and the gate's SiLU by the up projection, in one pass, and adds the experts, the shared expert and the
+    // residual in one.
+    g.expand(weights);
     // An NVFP4 expert's blocks hold its weights over a scale of its own, by which its products are multiplied.
     const auto scaled = [&](ggml_tensor * product, const std::string & name) {
         if (!expert_scales_) return product;
         // The scales of the chosen experts, taken by the ids of every row at once from the one row of scales.
         ggml_tensor * scales = ggml_get_rows(c, ggml_reshape_2d(c, m_.tensor(p + name + "_scale"), 1, experts_), ggml_reshape_1d(c, chosen, used_ * n));
-        return ggml_mul(c, product, ggml_reshape_3d(c, scales, 1, used_, n));
+        scales = ggml_reshape_3d(c, scales, 1, used_, n);
+        g.expand(scales);
+        return ggml_mul(c, product, scales);
     };
     ggml_tensor * gate = scaled(mul_mat_id(c, m_.tensor(p + "ffn_gate_exps"), rows, chosen), "ffn_gate_exps");
+    g.expand(gate);
     ggml_tensor * up = scaled(mul_mat_id(c, m_.tensor(p + "ffn_up_exps"), rows, chosen), "ffn_up_exps");
+    g.expand(up);
     ggml_tensor * down = scaled(mul_mat_id_f32_activations(c, m_.tensor(p + "ffn_down_exps"), ggml_mul(c, ggml_silu(c, gate), up), chosen), "ffn_down_exps");
     down = ggml_mul(c, down, weights);
-    ggml_tensor * sum = nullptr;
-    for (int e = 0; e < used_; e++) {
-        ggml_tensor * one = ggml_view_2d(c, down, h_, n, down->nb[2], (size_t) e * down->nb[1]);
-        sum = sum ? ggml_add(c, sum, one) : one;
-    }
+    ggml_tensor * shared_up = mul_mat(c, m_.tensor(p + "ffn_up_shexp"), x);
+    g.expand(shared_up);
     ggml_tensor * shared = mul_mat_f32_activations(c, m_.tensor(p + "ffn_down_shexp"),
-                                                   ggml_mul(c, ggml_silu(c, mul_mat(c, m_.tensor(p + "ffn_gate_shexp"), x)), mul_mat(c, m_.tensor(p + "ffn_up_shexp"), x)));
+                                                   ggml_mul(c, ggml_silu(c, mul_mat(c, m_.tensor(p + "ffn_gate_shexp"), x)), shared_up));
     shared = ggml_mul(c, shared, ggml_sigmoid(c, mul_mat(c, m_.tensor(p + "ffn_gate_inp_shexp"), x)));
+    g.expand(shared);
+    std::vector<ggml_tensor *> ones;
+    for (int e = 0; e < used_; e++) {
+        ones.push_back(ggml_view_2d(c, down, h_, n, down->nb[2], (size_t) e * down->nb[1]));
+        g.expand(ones.back());
+    }
+    ggml_tensor * sum = ones[0];
+    for (int e = 1; e < used_; e++) sum = ggml_add(c, sum, ones[(size_t) e]);
     return ggml_add(c, sum, shared);
 }
 
